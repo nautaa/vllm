@@ -292,15 +292,25 @@ class FSOffloadingWorker(OffloadingWorker):
                 capacity = self._blocks_per_file - file_blk_start
                 n_blks = min(capacity, g.group_size - dev_blk)
 
-                ops = [
-                    FileOp(
-                        ptrs[ref_start + dev_blk + b],
-                        sizes[ref_start + dev_blk + b],
-                        tensor_offset + (file_blk_start + b) * page_size,
-                    )
-                    for ref_start, tensor_offset, page_size in ref_layouts
-                    for b in range(n_blks)
-                ]
+                ops: list[FileOp] = []
+                for ref_start, tensor_offset, page_size in ref_layouts:
+                    start = ref_start + dev_blk
+                    offset = tensor_offset + file_blk_start * page_size
+                    op = FileOp(ptrs[start], sizes[start], offset)
+                    ops.append(op)
+                    if n_blks == 1:
+                        continue
+                    # A run must stay within one tensor and skip no file padding.
+                    for j in range(start + 1, start + n_blks):
+                        offset += page_size
+                        if (
+                            op.device_ptr + op.size_bytes == ptrs[j]
+                            and op.file_offset + op.size_bytes == offset
+                        ):
+                            op.size_bytes += sizes[j]
+                        else:
+                            op = FileOp(ptrs[j], sizes[j], offset)
+                            ops.append(op)
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))

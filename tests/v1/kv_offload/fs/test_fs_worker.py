@@ -152,26 +152,17 @@ def _make_device_ptrs(
 
 
 def test_offset_within_single_file(monkeypatch):
-    """blocks_per_file=3, block_indices=(1,), 2 blocks → 1 file at positions 1,2."""
+    """A contiguous load can start partway through a file."""
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     worker = RecordingFSWorker(blocks_per_file=3)
-    block_size = 64
-    device_ptrs = _make_device_ptrs(
-        n_blocks=2, n_data_refs=1, block_size=block_size, block_indices=(1,)
-    )
-    keys = _keys(1)
+    device_ptrs = _make_device_ptrs(2, 1, 64, (1,))
+    worker.submit_load(1, FSLoadStoreSpec(_keys(1)), device_ptrs)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
-    for c in completions:
-        c.result()
-
-    assert len(worker.recorded) == 1
-    _, ops = worker.recorded[0]
-    assert len(ops) == 2
-    # file offsets should be at positions 1 and 2, not 0 and 1
-    assert ops[0].file_offset == 1 * block_size
-    assert ops[1].file_offset == 2 * block_size
+    [(_, ops)] = worker.recorded
+    assert ops == [FileOp(int(device_ptrs.ptrs[0]), 128, 64)]
+    [result] = worker.get_finished()
+    assert result.transfer_size == 128
 
 
 def test_offset_spanning_two_files(monkeypatch):
@@ -183,28 +174,28 @@ def test_offset_spanning_two_files(monkeypatch):
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     worker = RecordingFSWorker(blocks_per_file=3)
-    block_size = 64
-    device_ptrs = _make_device_ptrs(
-        n_blocks=3, n_data_refs=1, block_size=block_size, block_indices=(2,)
-    )
-    keys = _keys(2)
+    device_ptrs = _make_device_ptrs(3, 1, 64, (2,))
+    worker.submit_store(1, device_ptrs, FSLoadStoreSpec(_keys(2)))
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
-    for c in completions:
-        c.result()
+    assert [ops for _, ops in worker.recorded] == [
+        [FileOp(int(device_ptrs.ptrs[0]), 64, 128)],
+        [FileOp(int(device_ptrs.ptrs[1]), 128, 0)],
+    ]
 
-    assert len(worker.recorded) == 2
 
-    # First file: 1 block at file position 2
-    _, ops0 = worker.recorded[0]
-    assert len(ops0) == 1
-    assert ops0[0].file_offset == 2 * block_size
+def test_coalesce_only_within_contiguous_tensor_runs(monkeypatch):
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    worker = RecordingFSWorker(4, pages=(64, 64), refs=((0, 64), (1, 64)))
+    ptrs = _make_device_ptrs(4, 2, 64, (0,))
+    ptrs.ptrs[:] = [128, 192, 512, 576, 640, 704, 768, 832]
+    worker.submit_store(1, ptrs, FSLoadStoreSpec(_keys(1)))
 
-    # Second file: 2 blocks at file positions 0,1
-    _, ops1 = worker.recorded[1]
-    assert len(ops1) == 2
-    assert ops1[0].file_offset == 0 * block_size
-    assert ops1[1].file_offset == 1 * block_size
+    [(_, ops)] = worker.recorded
+    assert ops == [
+        FileOp(128, 128, 0),
+        FileOp(512, 128, 128),
+        FileOp(640, 256, 256),
+    ]
 
 
 _OP = FileOp(device_ptr=0, size_bytes=4, file_offset=4)
